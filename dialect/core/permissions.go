@@ -681,9 +681,9 @@ func nestedReadFields(stmt InspectStatement, into []InspectField) []InspectField
 	return into
 }
 
-// outputName is the name a field comes out under: its alias where it has one,
-// its own name otherwise.
-func outputName(f InspectField) string {
+// OutputName is the name a field comes out under: its alias where it has
+// one, its own name otherwise.
+func OutputName(f InspectField) string {
 	if f.Alias != nil && *f.Alias != "" {
 		return *f.Alias
 	}
@@ -691,7 +691,7 @@ func outputName(f InspectField) string {
 }
 
 func fieldOutputName(f InspectField, driverCol string) bool {
-	return strings.EqualFold(outputName(f), driverCol)
+	return strings.EqualFold(OutputName(f), driverCol)
 }
 
 // operationToAction maps an inspected operation to the permission it needs.

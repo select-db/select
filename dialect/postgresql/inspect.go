@@ -259,12 +259,17 @@ func (i *Inspector) inspectSelectNoParens(selectNoParens pg.ISelect_no_parensCon
 
 	// Process every branch of UNION / INTERSECT / EXCEPT independently so that
 	// column-to-table resolution uses only that branch's FROM clause.
+	tookOutputs := false
 	if selectClause := selectNoParens.Select_clause(); selectClause != nil {
 		for _, intersect := range selectClause.AllSimple_select_intersect() {
 			for _, primary := range intersect.AllSimple_select_pramary() {
 				branch := i.inspectSelectPrimary(primary, selectNoParens, ctes, cteSubqueries, cteToSubqueryMap)
 				if branch == nil {
 					continue
+				}
+				if !tookOutputs {
+					result.Outputs = branch.Outputs
+					tookOutputs = true
 				}
 				result.Tables = core.MergeInspectTables(result.Tables, branch.Tables)
 				result.Fields = core.MergeInspectFields(result.Fields, branch.Fields)
@@ -407,6 +412,7 @@ func (i *Inspector) inspectSelectPrimary(
 		Fields:     fields,
 		Where:      i.resolver.ThroughVirtual(tested, relationRefs, scope, allSubqueries),
 		Subqueries: subqueries,
+		Outputs:    i.selectOutputs(primary, relationRefs, scope),
 	}
 }
 
@@ -587,10 +593,15 @@ func (i *Inspector) inspectTableShorthand(relation pg.IRelation_exprContext) *co
 	// The columns are the statement, as they are for the SELECT * it stands
 	// for. Without them the see check has no field to find and hides nothing.
 	fields := core.TableFields(i.meta, schema, table, i.dialect)
+	outputs := make([]string, 0, len(fields))
+	for _, field := range fields {
+		outputs = append(outputs, core.OutputName(field))
+	}
 	return &core.InspectStatement{
 		Operation: core.InspectOpSelect,
 		Tables:    []core.InspectTable{{Name: table, Schema: schema}},
 		Fields:    fields,
+		Outputs:   outputs,
 	}
 }
 
@@ -1500,6 +1511,103 @@ func (i *Inspector) extractSelectFields(
 	return fields
 }
 
+// targetLabelAlias is the output name a target's AS label gives it, normalized
+// and empty where there is no label.
+func (i *Inspector) targetLabelAlias(t *pg.Target_labelContext) string {
+	if t == nil || t.Target_alias() == nil {
+		return ""
+	}
+	aliasCtx := t.Target_alias()
+	var aliasText string
+	if collabel := aliasCtx.Collabel(); collabel != nil {
+		aliasText = collabel.GetText()
+	} else if identifier := aliasCtx.Identifier(); identifier != nil {
+		aliasText = identifier.GetText()
+	}
+	if aliasText == "" {
+		return ""
+	}
+	return i.dialect.NormalizeIdentifier(aliasText)
+}
+
+// soleColumnRef returns the column reference an expression is when no operator
+// or call wraps it: "c1" or "t.c1", but not "c1 + 1" or "max(c1)".
+func soleColumnRef(expr antlr.Tree) pg.IColumnrefContext {
+	if expr == nil {
+		return nil
+	}
+	if cref, ok := expr.(pg.IColumnrefContext); ok {
+		return cref
+	}
+	var only antlr.Tree
+	children := 0
+	for _, child := range expr.GetChildren() {
+		if child == nil {
+			continue
+		}
+		children++
+		if ct, ok := child.(antlr.Tree); ok {
+			only = ct
+		}
+	}
+	if children != 1 {
+		return nil
+	}
+	return soleColumnRef(only)
+}
+
+// selectOutputs are the names a select's target list hands up: an AS label
+// where it has one, the column a bare reference names, or the columns a star
+// expands to. A computed expression with no label contributes nothing, since
+// its generated name is no column a join can pair on.
+func (i *Inspector) selectOutputs(
+	primary pg.ISimple_select_pramaryContext,
+	refs []core.RelationRef,
+	scope core.Scope,
+) []string {
+	if primary == nil {
+		return nil
+	}
+	targetList := primary.Target_list()
+	if targetList == nil && primary.Opt_target_list() != nil {
+		targetList = primary.Opt_target_list().Target_list()
+	}
+	if targetList == nil {
+		return nil
+	}
+	var outputs []string
+	for _, targetEl := range targetList.AllTarget_el() {
+		switch t := targetEl.(type) {
+		case *pg.Target_starContext:
+			if t.STAR() != nil {
+				for _, field := range i.resolver.Star(refs, scope) {
+					outputs = append(outputs, core.OutputName(field))
+				}
+			}
+		case *pg.Target_columnrefContext:
+			name, prefix := i.extractColumnInfo(t.Columnref())
+			if name == "*" {
+				for _, field := range i.resolver.QualifiedStar(prefix, refs, scope) {
+					outputs = append(outputs, core.OutputName(field))
+				}
+			} else if name != "" {
+				outputs = append(outputs, name)
+			}
+		case *pg.Target_labelContext:
+			if alias := i.targetLabelAlias(t); alias != "" {
+				outputs = append(outputs, alias)
+				continue
+			}
+			if cref := soleColumnRef(t.A_expr()); cref != nil {
+				if name, _ := i.extractColumnInfo(cref); name != "" {
+					outputs = append(outputs, name)
+				}
+			}
+		}
+	}
+	return outputs
+}
+
 // extractFieldsFromTarget extracts all fields from a target element.
 // A single target element may reference multiple columns (e.g. c1 + c2, COALESCE(c1, c2)).
 // The alias (if any) is attached only to the first field, it describes the output expression,
@@ -1531,17 +1639,8 @@ func (i *Inspector) extractFieldsFromTarget(
 
 	case *pg.Target_labelContext:
 		var alias *string
-		if aliasCtx := t.Target_alias(); aliasCtx != nil {
-			var aliasText string
-			if collabel := aliasCtx.Collabel(); collabel != nil {
-				aliasText = collabel.GetText()
-			} else if identifier := aliasCtx.Identifier(); identifier != nil {
-				aliasText = identifier.GetText()
-			}
-			if aliasText != "" {
-				aliasText = i.dialect.NormalizeIdentifier(aliasText)
-				alias = &aliasText
-			}
+		if aliasText := i.targetLabelAlias(t); aliasText != "" {
+			alias = &aliasText
 		}
 		if expr := t.A_expr(); expr != nil {
 			cols := i.extractAllColumnsFromExpr(expr)
@@ -2065,6 +2164,9 @@ func (fw *fromWalker) walk(fromList pg.IFrom_listContext) ([]core.RelationRef, m
 			// Parse the subquery to extract its inner table references and columns
 			subqueryRefs, columns := fw.parseSubqueryFromAST(subquery)
 			refs = append(refs, subqueryRefs...)
+			if names := fw.aliasColumnNames(relationRef); len(names) > 0 {
+				columns = names
+			}
 
 			// Store columns for this subquery (use Table as key since alias is in Table field)
 			if ref != nil && len(columns) > 0 && ref.Table != "" {
@@ -2092,6 +2194,9 @@ func (fw *fromWalker) walk(fromList pg.IFrom_listContext) ([]core.RelationRef, m
 					// Parse the subquery to extract its inner table references and columns
 					subqueryRefs, columns := fw.parseSubqueryFromAST(subquery)
 					refs = append(refs, subqueryRefs...)
+					if names := fw.aliasColumnNames(joinedTableRef); len(names) > 0 {
+						columns = names
+					}
 
 					// Store columns for this subquery
 					// For subqueries, use Table as the key (since alias is now in Table field)
@@ -2112,6 +2217,32 @@ func (fw *fromWalker) walk(fromList pg.IFrom_listContext) ([]core.RelationRef, m
 	}
 
 	return refs, subqueryColumns
+}
+
+// aliasColumnNames are the names a relation's column alias list gives it,
+// "(VALUES ('x')) AS s(c2)" returning c2. They replace whatever names the
+// subquery body would otherwise supply.
+func (fw *fromWalker) aliasColumnNames(relationRef pg.ITable_refContext) []core.Column {
+	if relationRef == nil || relationRef.Opt_alias_clause() == nil {
+		return nil
+	}
+	aliasClause := relationRef.Opt_alias_clause().Table_alias_clause()
+	if aliasClause == nil || aliasClause.Name_list() == nil {
+		return nil
+	}
+	names := aliasClause.Name_list().AllName()
+	columns := make([]core.Column, 0, len(names))
+	for _, name := range names {
+		if name == nil {
+			continue
+		}
+		columns = append(columns, core.Column{
+			Name:     fw.dialect.NormalizeIdentifier(name.GetText()),
+			Type:     "unknown",
+			Nullable: true,
+		})
+	}
+	return columns
 }
 
 func (fw *fromWalker) parseSubqueryFromAST(subquery pg.ISelect_with_parensContext) ([]core.RelationRef, []core.Column) {
