@@ -77,6 +77,11 @@ type InspectStatement struct {
 	// clause. Unmarked means its value reaches the row, which is the answer
 	// that refuses rather than leaks.
 	Filter bool
+
+	// Outputs are the column names the statement hands up, in the dialect's
+	// own spelling. A CTE or derived table is paired by these, not by the
+	// columns its body reads; nil means the statement did not record them.
+	Outputs []string
 }
 
 // InspectTestCase represents a single inspect test case.

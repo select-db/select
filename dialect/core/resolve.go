@@ -263,24 +263,68 @@ func (r Resolver) NamedColumns(names []string, refs []RelationRef, s Scope) []In
 }
 
 // SharedColumns returns the columns a NATURAL join pairs rows on: every name
-// more than one relation in scope carries.
+// more than one relation in scope returns. A relation returns its own columns,
+// a CTE the names its body outputs and a derived table the columns its
+// subquery hands up; the columns a body reads are not what it returns.
 func (r Resolver) SharedColumns(refs []RelationRef, s Scope) []InspectField {
-	all := r.Star(refs, s)
-	relations := make(map[string]map[string]bool, len(all))
-	for _, field := range all {
-		name := r.Dialect.NormalizeIdentifier(field.Name)
-		if relations[name] == nil {
-			relations[name] = make(map[string]bool, 2)
+	outputs := make([][]InspectField, len(refs))
+	carriers := make(map[string]int)
+	for idx, ref := range refs {
+		outputs[idx] = r.relationOutputs(ref, s)
+		seen := make(map[string]bool, len(outputs[idx]))
+		for _, field := range outputs[idx] {
+			name := r.Dialect.NormalizeIdentifier(field.Name)
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			carriers[name]++
 		}
-		relations[name][field.Schema+"."+field.Table] = true
 	}
 	var fields []InspectField
-	for _, field := range all {
-		if len(relations[r.Dialect.NormalizeIdentifier(field.Name)]) > 1 {
-			fields = append(fields, field)
+	for _, out := range outputs {
+		for _, field := range out {
+			if carriers[r.Dialect.NormalizeIdentifier(field.Name)] > 1 {
+				fields = append(fields, field)
+			}
 		}
 	}
 	return fields
+}
+
+// relationOutputs are the fields a relation in scope returns, named under the
+// relation so ThroughVirtual can rewrite them to the columns behind it.
+func (r Resolver) relationOutputs(ref RelationRef, s Scope) []InspectField {
+	if cte, ok := r.matchCTE(s.CTEs, ref); ok {
+		result, ok := s.CTEResults[r.Dialect.NormalizeIdentifier(cte.Table)]
+		if !ok || result == nil {
+			return r.cteFields(cte, s)
+		}
+		names := result.Outputs
+		if names == nil {
+			for _, field := range result.Fields {
+				names = append(names, OutputName(field))
+			}
+		}
+		fields := make([]InspectField, 0, len(names))
+		for _, name := range names {
+			fields = append(fields, InspectField{Name: name, Table: cte.Table})
+		}
+		return fields
+	}
+	if ref.Schema == "" {
+		if columns, ok := s.Subqueries[ref.Table]; ok {
+			fields := make([]InspectField, 0, len(columns))
+			for _, column := range columns {
+				fields = append(fields, InspectField{Name: column.Name, Table: ref.Table, Schema: r.Meta.DefaultSchema})
+			}
+			return fields
+		}
+		if ref.IsVirtual {
+			return nil
+		}
+	}
+	return TableFields(r.Meta, ref.Schema, ref.Table, r.Dialect)
 }
 
 // RelationRefsOf reads back the relations a statement resolved to, for a clause
@@ -355,14 +399,14 @@ func (r Resolver) ThroughVirtual(fields []InspectField, refs []RelationRef, s Sc
 		for _, source := range underlying {
 			// The name to match is the one the subquery hands up, which an
 			// alias replaces: "(SELECT email AS e FROM users) s" gives s.e.
-			if r.Dialect.NormalizeIdentifier(outputName(source)) != r.Dialect.NormalizeIdentifier(field.Name) {
+			if r.Dialect.NormalizeIdentifier(OutputName(source)) != r.Dialect.NormalizeIdentifier(field.Name) {
 				continue
 			}
 			// The column carries its own name from here on, since that is the
 			// name a rule hides. What the outer statement calls it stays as
 			// the alias, which is the name its result column comes out under.
 			rewritten := InspectField{Name: source.Name, Table: source.Table, Schema: source.Schema}
-			if outer := outputName(field); r.Dialect.NormalizeIdentifier(outer) != r.Dialect.NormalizeIdentifier(source.Name) {
+			if outer := OutputName(field); r.Dialect.NormalizeIdentifier(outer) != r.Dialect.NormalizeIdentifier(source.Name) {
 				rewritten.Alias = &outer
 			}
 			resolved = append(resolved, rewritten)
@@ -376,6 +420,11 @@ func (r Resolver) ThroughVirtual(fields []InspectField, refs []RelationRef, s Sc
 // statement behind it returns.
 func (r Resolver) virtualFields(refs []RelationRef, s Scope, subqueries []InspectStatement) map[string][]InspectField {
 	virtual := make(map[string][]InspectField, len(s.CTEs)+len(s.Subqueries))
+	for alias := range s.Subqueries {
+		// A derived table with no statement behind it reads no table, so a
+		// field naming it resolves to nothing instead of surviving unmapped.
+		virtual[r.Dialect.NormalizeIdentifier(alias)] = nil
+	}
 
 	// A name the statement qualified is the real table even where a CTE
 	// shadows the bare one, so its columns are not the CTE's.

@@ -404,8 +404,13 @@ func (i *Inspector) inspectSelect(selectStmt sqlite.ISelect_stmtContext) *core.I
 		result.Tables = core.MergeInspectTables(result.Tables, sub.Tables)
 	}
 
+	tookOutputs := false
 	for _, selectCore := range selectCores {
 		branch := i.inspectSelectCore(selectCore, selectStmt, ctes, cteSubqueries, cteToSubqueryMap)
+		if !tookOutputs {
+			result.Outputs = branch.Outputs
+			tookOutputs = true
+		}
 		result.Tables = core.MergeInspectTables(result.Tables, branch.Tables)
 		result.Fields = core.MergeInspectFields(result.Fields, branch.Fields)
 		result.Where = core.MergeInspectFields(result.Where, branch.Where)
@@ -641,6 +646,7 @@ func (i *Inspector) inspectSelectCore(
 		Fields:     fields,
 		Where:      i.resolver.ThroughVirtual(tested, relationRefs, scope, allSubqueries),
 		Subqueries: subqueries,
+		Outputs:    i.selectOutputs(selectCore, relationRefs, scope),
 	}
 }
 
@@ -1495,6 +1501,53 @@ func (i *Inspector) extractSelectFields(
 	}
 
 	return fields
+}
+
+// selectOutputs are the names a select core's result columns hand up: a
+// column alias where it has one, the column a bare reference names, or the
+// columns a wild card expands to. A computed expression with no alias
+// contributes nothing, since the name SQLite gives it is no column a join can
+// pair on.
+func (i *Inspector) selectOutputs(
+	selectCore sqlite.ISelect_coreContext,
+	refs []core.RelationRef,
+	scope core.Scope,
+) []string {
+	if selectCore == nil {
+		return nil
+	}
+	resultColumns := selectCore.AllResult_column()
+	if len(resultColumns) == 0 {
+		return nil
+	}
+	var outputs []string
+	for _, resultCol := range resultColumns {
+		if resultCol == nil {
+			continue
+		}
+		switch {
+		case resultCol.STAR() != nil && resultCol.Table_name() == nil:
+			for _, field := range i.resolver.Star(refs, scope) {
+				outputs = append(outputs, core.OutputName(field))
+			}
+		case resultCol.Table_name() != nil && resultCol.DOT() != nil && resultCol.STAR() != nil:
+			tableName := i.dialect.NormalizeIdentifier(resultCol.Table_name().Any_name().GetText())
+			for _, field := range i.resolver.QualifiedStar(tableName, refs, scope) {
+				outputs = append(outputs, core.OutputName(field))
+			}
+		case resultCol.Column_alias() != nil:
+			if name := i.dialect.NormalizeIdentifier(resultCol.Column_alias().GetText()); name != "" {
+				outputs = append(outputs, name)
+			}
+		case resultCol.Expr() != nil && resultCol.Expr().Column_name() != nil:
+			if anyName := resultCol.Expr().Column_name().Any_name(); anyName != nil {
+				if name := i.dialect.NormalizeIdentifier(anyName.GetText()); name != "" {
+					outputs = append(outputs, name)
+				}
+			}
+		}
+	}
+	return outputs
 }
 
 // exprColumnRef holds a raw column reference found in an expression.

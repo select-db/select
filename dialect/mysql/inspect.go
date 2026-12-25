@@ -277,6 +277,7 @@ func (i *Inspector) inspectQueryExpression(qe mysql.IQueryExpressionContext) *co
 		i.mergeBranchesIntoResult(body, qe, result, ctes, cteSubqueries, cteToSubqueryMap)
 	} else if parens != nil {
 		if inner := i.inspectQueryExpressionParens(parens); inner != nil {
+			result.Outputs = inner.Outputs
 			result.Tables = core.MergeInspectTables(result.Tables, inner.Tables)
 			result.Fields = core.MergeInspectFields(result.Fields, inner.Fields)
 			result.Where = core.MergeInspectFields(result.Where, inner.Where)
@@ -326,23 +327,26 @@ func (i *Inspector) mergeBranchesIntoResult(
 	cteSubqueries []core.InspectStatement,
 	cteToSubqueryMap map[string]*core.InspectStatement,
 ) {
-	for _, prim := range body.AllQueryPrimary() {
-		branch := i.inspectQueryPrimary(prim, tail, ctes, cteSubqueries, cteToSubqueryMap)
+	tookOutputs := false
+	for _, child := range body.GetChildren() {
+		var branch *core.InspectStatement
+		switch c := child.(type) {
+		case *mysql.QueryPrimaryContext:
+			branch = i.inspectQueryPrimary(c, tail, ctes, cteSubqueries, cteToSubqueryMap)
+		case *mysql.QueryExpressionParensContext:
+			branch = i.inspectQueryExpressionParens(c)
+		}
 		if branch == nil {
 			continue
+		}
+		if !tookOutputs {
+			result.Outputs = branch.Outputs
+			tookOutputs = true
 		}
 		result.Tables = core.MergeInspectTables(result.Tables, branch.Tables)
 		result.Fields = core.MergeInspectFields(result.Fields, branch.Fields)
 		result.Where = core.MergeInspectFields(result.Where, branch.Where)
 		result.Subqueries = append(result.Subqueries, branch.Subqueries...)
-	}
-	for _, parens := range body.AllQueryExpressionParens() {
-		if inner := i.inspectQueryExpressionParens(parens); inner != nil {
-			result.Tables = core.MergeInspectTables(result.Tables, inner.Tables)
-			result.Fields = core.MergeInspectFields(result.Fields, inner.Fields)
-			result.Where = core.MergeInspectFields(result.Where, inner.Where)
-			result.Subqueries = append(result.Subqueries, inner.Subqueries...)
-		}
 	}
 }
 
@@ -407,6 +411,7 @@ func (i *Inspector) inspectQueryPrimary(
 		Fields:     fields,
 		Where:      where,
 		Subqueries: subqueries,
+		Outputs:    i.selectOutputs(spec, relationRefs, scope),
 	}
 }
 
@@ -567,10 +572,15 @@ func (i *Inspector) inspectTableShorthand(ref mysql.ITableRefContext) *core.Insp
 	// The columns are the statement, as they are for the SELECT * it stands
 	// for. Without them the see check has no field to find and hides nothing.
 	fields := core.TableFields(i.meta, schema, table, i.dialect)
+	outputs := make([]string, 0, len(fields))
+	for _, field := range fields {
+		outputs = append(outputs, core.OutputName(field))
+	}
 	return &core.InspectStatement{
 		Operation: core.InspectOpSelect,
 		Tables:    []core.InspectTable{{Name: table, Schema: schema}},
 		Fields:    fields,
+		Outputs:   outputs,
 	}
 }
 
@@ -1527,10 +1537,17 @@ func (l *relationRefListener) EnterDerivedTable(ctx *mysql.DerivedTableContext) 
 			}
 		}
 	} else if sq := ctx.Subquery(); sq != nil {
-		// Inspect the subquery and use its fields as the column list.
+		// A derived table hands up the names its select outputs, not the
+		// columns its body reads.
 		if sub := l.inspector.inspectSubquery(sq); sub != nil {
-			for _, f := range sub.Fields {
-				cols = append(cols, core.Column{Name: f.Name, Type: "unknown"})
+			names := sub.Outputs
+			if names == nil {
+				for _, f := range sub.Fields {
+					names = append(names, core.OutputName(f))
+				}
+			}
+			for _, name := range names {
+				cols = append(cols, core.Column{Name: name, Type: "unknown"})
 			}
 		}
 	}
@@ -1605,6 +1622,87 @@ func (i *Inspector) extractSelectFields(
 		fields = append(fields, i.processSelectItem(item, relationRefs, ctes, subqueryColumns, cteToSubqueryMap)...)
 	}
 	return fields
+}
+
+// soleColumnRef returns the column reference an expression is when no operator
+// or call wraps it: "c1" or "t.c1", but not "c1 + 1" or "max(c1)".
+func soleColumnRef(expr mysql.IExprContext) mysql.IColumnRefContext {
+	if expr == nil {
+		return nil
+	}
+	text := expr.GetText()
+	var found mysql.IColumnRefContext
+	var walk func(antlr.Tree)
+	walk = func(node antlr.Tree) {
+		if node == nil || found != nil {
+			return
+		}
+		if cref, ok := node.(*mysql.ColumnRefContext); ok {
+			found = cref
+			return
+		}
+		for _, child := range node.GetChildren() {
+			if ct, ok := child.(antlr.Tree); ok {
+				walk(ct)
+			}
+		}
+	}
+	walk(expr)
+	if found == nil || found.GetText() != text {
+		return nil
+	}
+	return found
+}
+
+// selectOutputs are the names a select's item list hands up: a select alias
+// where it has one, the column a bare reference names, or the columns a wild
+// card expands to. A computed expression with no alias contributes nothing,
+// since the name MySQL gives it is no column a join can pair on.
+func (i *Inspector) selectOutputs(
+	spec mysql.IQuerySpecificationContext,
+	refs []core.RelationRef,
+	scope core.Scope,
+) []string {
+	if spec == nil || spec.SelectItemList() == nil {
+		return nil
+	}
+	il := spec.SelectItemList()
+	var outputs []string
+	if il.MULT_OPERATOR() != nil {
+		for _, field := range i.resolver.Star(refs, scope) {
+			outputs = append(outputs, core.OutputName(field))
+		}
+	}
+	for _, item := range il.AllSelectItem() {
+		if item == nil {
+			continue
+		}
+		if tw := item.TableWild(); tw != nil {
+			ids := tw.AllIdentifier()
+			if len(ids) == 0 {
+				continue
+			}
+			prefix := i.dialect.NormalizeIdentifier(ids[len(ids)-1].GetText())
+			for _, field := range i.resolver.QualifiedStar(prefix, refs, scope) {
+				outputs = append(outputs, core.OutputName(field))
+			}
+			continue
+		}
+		if alias := item.SelectAlias(); alias != nil {
+			if name := i.aliasName(alias); name != "" {
+				outputs = append(outputs, name)
+				continue
+			}
+		}
+		if expr := item.Expr(); expr != nil {
+			if cref := soleColumnRef(expr); cref != nil {
+				if name := i.dialect.NormalizeIdentifier(i.columnRefName(cref)); name != "" {
+					outputs = append(outputs, name)
+				}
+			}
+		}
+	}
+	return outputs
 }
 
 func (i *Inspector) processSelectItem(
